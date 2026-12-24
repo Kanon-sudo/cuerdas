@@ -1,0 +1,26 @@
+[package]
+name = "cuerdas"
+version = "0.1.2"
+edition = "2021"
+authors = ["Kanon-sudo"]
+description = "Editor nativo de partituras y tablaturas para macOS con síntesis MIDI, transcripción local por IA y servidor MCP"
+license = "MIT"
+repository = "https://github.com/Kanon-sudo/cuerdas"
+homepage = "https://github.com/Kanon-sudo/cuerdas"
+readme = "README.md"
+keywords = ["music", "tablature", "guitar", "midi", "mcp"]
+categories = ["multimedia::audio", "gui"]
+
+[dependencies]
+eframe = { version = "0.29.1", default-features = false, features = ["default_fonts", "glow"] }
+rfd = "0.15.4"
+serde_json = "1"
+png = "0.17.16"
+roxmltree = "0.20"
+flate2 = "1.1"
+winit = "0.30"
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+strip = "symbols"

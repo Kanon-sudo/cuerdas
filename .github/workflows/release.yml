@@ -1,0 +1,135 @@
+name: Release macOS
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release-macos:
+    name: Build & Publish macOS Release
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Verify tag matches Cargo.toml version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          CARGO_VER="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          if [[ "$TAG_VER" != "$CARGO_VER" ]]; then
+            echo "ERROR: el tag (${GITHUB_REF_NAME}) no coincide con Cargo.toml (v${CARGO_VER})." >&2
+            exit 1
+          fi
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests before packaging
+        run: cargo test --locked
+
+      - name: Import Apple Developer ID certificate (optional)
+        id: signing
+        env:
+          MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          CODESIGN_IDENTITY_SECRET: ${{ secrets.CODESIGN_IDENTITY }}
+        run: |
+          if [[ -n "$MACOS_CERTIFICATE_P12" && -n "$CODESIGN_IDENTITY_SECRET" ]]; then
+            KEYCHAIN_PATH="$RUNNER_TEMP/cuerdas-build.keychain-db"
+            KEYCHAIN_PASS="$(uuidgen)"
+            CERT_PATH="$RUNNER_TEMP/cert.p12"
+            echo "$MACOS_CERTIFICATE_P12" | base64 --decode > "$CERT_PATH"
+            security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+            security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security import "$CERT_PATH" -P "$MACOS_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+            security list-keychain -d user -s "$KEYCHAIN_PATH"
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH" >/dev/null
+            rm -f "$CERT_PATH"
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "CODESIGN_IDENTITY=$CODESIGN_IDENTITY_SECRET" >> "$GITHUB_ENV"
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "Usando firma ad-hoc (secretos Developer ID no configurados)."
+          fi
+
+      - name: Build Cuerdas.app bundle
+        run: ./scripts/bundle_mac.sh
+
+      - name: Notarize and staple Cuerdas.app (optional)
+        id: notary
+        if: steps.signing.outputs.signed == 'true'
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          if [[ -n "$APPLE_ID" && -n "$APPLE_TEAM_ID" && -n "$APPLE_APP_PASSWORD" ]]; then
+            NOTARY_ZIP="$RUNNER_TEMP/Cuerdas-notarize.zip"
+            ditto -c -k --sequesterRsrc --keepParent Cuerdas.app "$NOTARY_ZIP"
+            xcrun notarytool submit "$NOTARY_ZIP" \
+              --apple-id "$APPLE_ID" \
+              --team-id "$APPLE_TEAM_ID" \
+              --password "$APPLE_APP_PASSWORD" \
+              --wait
+            xcrun stapler staple Cuerdas.app
+            xcrun stapler validate Cuerdas.app
+            echo "stapled=true" >> "$GITHUB_OUTPUT"
+            rm -f "$NOTARY_ZIP"
+          else
+            echo "Omitiendo notarización (APPLE_ID / APPLE_TEAM_ID / APPLE_APP_PASSWORD no configurados)."
+          fi
+
+      - name: Package .dmg, .zip, and SHA256SUMS.txt
+        run: |
+          ./scripts/bundle_mac.sh --package-only
+          ./Cuerdas.app/Contents/MacOS/cuerdas --version
+          ls -lh dist/
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: Cuerdas-macOS-${{ github.ref_name }}
+          path: |
+            dist/*.dmg
+            dist/*.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v3
+        with:
+          draft: true
+          generate_release_notes: true
+          files: |
+            dist/*.dmg
+            dist/*.zip
+            dist/SHA256SUMS.txt
+          body: |
+            ### Instalación en macOS (Apple Silicon)
+
+            > **Estado de firma y compatibilidad:**
+            > - ${{ steps.notary.outputs.stapled == 'true' && 'Firma Developer ID y notarización de Apple verificadas.' || steps.signing.outputs.signed == 'true' && 'Firma Developer ID. Esta compilación se distribuye sin notarización.' || 'Firma ad-hoc. Esta compilación se distribuye sin notarización.' }}
+            > - **Entorno probado:** Apple Silicon (`arm64`) con macOS 27.2.1. El paquete declara macOS 12.0 como mínimo (`LSMinimumSystemVersion`), pendiente de validación en versiones anteriores de macOS.
+
+            1. Descarga el archivo **`.dmg`** o **`.zip`** de abajo.
+            2. Arrastra **Cuerdas.app** a tu carpeta `/Applications`.
+            3. Verifica la descarga junto a `SHA256SUMS.txt` antes de abrir la app:
+               ```bash
+               shasum -a 256 -c --ignore-missing SHA256SUMS.txt
+               ```
+            4. Si macOS indica que no puede verificar al desarrollador y confías en la descarga, usa **Abrir de todos modos** en **Privacidad y seguridad**. [Guía de Apple](https://support.apple.com/es-mx/guide/mac-help/mh40616/mac)

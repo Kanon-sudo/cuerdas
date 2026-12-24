@@ -1,0 +1,55 @@
+name: macOS CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Test, Lint & Package (macOS)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Rust unit tests
+        run: cargo test --locked
+
+      - name: Run Clippy
+        run: cargo clippy --locked --all-targets
+
+      - name: Validate Python & Bash scripts
+        run: |
+          python3 -c 'import ast, pathlib; [ast.parse(pathlib.Path(p).read_text()) for p in ("scripts/transcribe_audio.py", "scripts/mcp_http_bridge.py")]'
+          bash -n scripts/setup_transcriber.sh
+          bash -n scripts/bundle_mac.sh
+
+      - name: Build macOS bundle and release packages
+        run: |
+          ./scripts/bundle_mac.sh --package
+          plutil -lint Cuerdas.app/Contents/Info.plist
+          codesign --verify --strict Cuerdas.app
+          ./Cuerdas.app/Contents/MacOS/cuerdas --version
+          ls -lh dist/
+          cat dist/SHA256SUMS.txt
+
+      - name: Test MCP HTTP sessions with the bundled executable
+        env:
+          CUERDAS_BIN: ${{ github.workspace }}/Cuerdas.app/Contents/MacOS/cuerdas
+        run: python3 -m unittest discover -s scripts -p 'test_*.py'
