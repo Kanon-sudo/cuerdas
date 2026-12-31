@@ -18,7 +18,3 @@ __pycache__/
 
 # Generated / scratch screenshots (README assets live in /assets/)
 /shots/
-
-# Internal workspace & reverse-engineering notes (never publish)
-/MECHANICS.md
-/mechanics.json

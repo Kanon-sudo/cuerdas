@@ -1160,9 +1160,26 @@ impl ipc::ActionHost for App {
         self.scroll_to_cursor = true;
         Ok(())
     }
-    fn save_file(&mut self, path: Option<PathBuf>, format: &str) -> Result<PathBuf, String> {
+    fn save_file(&mut self, path: Option<PathBuf>, format: &str, overwrite: bool) -> Result<PathBuf, String> {
         let format = format.to_ascii_lowercase();
-        let p = ipc::save_destination(path, self.path.as_ref(), &format)?;
+        let (p, overwriting_other) = ipc::save_destination(path, self.path.as_ref(), &format, overwrite)?;
+        if overwriting_other {
+            let confirmed = rfd::MessageDialog::new()
+                .set_level(rfd::MessageLevel::Warning)
+                .set_title("Confirmar sobrescritura (MCP)")
+                .set_description(&format!(
+                    "Un agente MCP solicitó sobrescribir el archivo existente:\n{}\n\n¿Deseas reemplazarlo?",
+                    p.display()
+                ))
+                .set_buttons(rfd::MessageButtons::YesNo)
+                .show();
+            if confirmed != rfd::MessageDialogResult::Yes {
+                return Err("Sobrescritura cancelada por el usuario.".into());
+            }
+        }
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
         match format.as_str() {
             "mid" | "midi" => {
                 std::fs::write(&p, player::to_midi(&self.song)).map_err(|e| e.to_string())?;

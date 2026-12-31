@@ -50,14 +50,21 @@ fi
 if [[ "$component" != "basic-pitch" ]]; then touch "$VENV_DIR/.demucs-pending"; fi
 if [[ "$component" != "demucs" ]]; then touch "$VENV_DIR/.basic-pitch-pending"; fi
 
-packages=("setuptools<81" "numpy<2" "librosa>=0.10.1" "soundfile>=0.12.1" "scipy>=1.11")
+install_locked() {
+  local lockfile="$SCRIPT_DIR/$1"
+  if [[ ! -f "$lockfile" ]]; then
+    echo "ERROR: no se encontró el lockfile '$lockfile'." >&2
+    exit 1
+  fi
+  "$UV_BIN" pip install --no-progress --require-hashes --python "$python" -r "$lockfile"
+}
+
 if [[ "$component" != "basic-pitch" ]]; then
-  packages+=("torch>=2.2,<2.6" "torchaudio>=2.2,<2.6" "demucs>=4.0.1")
+  install_locked "requirements-demucs.lock"
 fi
 if [[ "$component" != "demucs" ]]; then
-  packages+=("basic-pitch>=0.3.3" "onnxruntime>=1.17")
+  install_locked "requirements-basic-pitch.lock"
 fi
-"$UV_BIN" pip install --no-progress --python "$python" "${packages[@]}"
 
 "$python" -c 'import numpy, librosa, soundfile, scipy'
 if [[ "$component" != "demucs" ]]; then

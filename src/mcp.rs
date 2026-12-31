@@ -265,12 +265,13 @@ pub fn tools_list() -> Vec<Value> {
         }),
         json!({
             "name": "save_file",
-            "description": "Guarda la canción en formato .gp5, o exporta a MIDI Formato 1 (.mid) o tablatura ASCII (.txt).",
+            "description": "Guarda la canción en formato .gp5, o exporta a MIDI Formato 1 (.mid) o tablatura ASCII (.txt). Fuerza la extensión según el formato y limita el guardado a la carpeta de la partitura abierta o de Cuerdas.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "Ruta destino (opcional si ya tiene archivo abierto)." },
-                    "format": { "type": "string", "enum": ["gp5", "mid", "txt"], "description": "Formato de salida (por defecto gp5)." }
+                    "path": { "type": "string", "description": "Ruta destino dentro de la carpeta de la partitura o de Cuerdas (opcional si ya tiene archivo abierto)." },
+                    "format": { "type": "string", "enum": ["gp5", "mid", "txt"], "description": "Formato de salida (por defecto gp5)." },
+                    "overwrite": { "type": "boolean", "description": "Debe ser true para sobrescribir un archivo existente distinto de la partitura abierta (en GUI además se pide confirmación)." }
                 }
             }
         }),

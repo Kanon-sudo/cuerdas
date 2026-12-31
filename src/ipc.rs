@@ -10,7 +10,7 @@ use crate::transcribe::{self, TranscribeOptions, TranscribeResult};
 use crate::view::Cursor;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
@@ -334,7 +334,7 @@ pub trait ActionHost {
     fn undo(&mut self) -> bool;
     fn redo(&mut self) -> bool;
     fn open_file(&mut self, path: PathBuf) -> Result<(), String>;
-    fn save_file(&mut self, path: Option<PathBuf>, format: &str) -> Result<PathBuf, String>;
+    fn save_file(&mut self, path: Option<PathBuf>, format: &str, overwrite: bool) -> Result<PathBuf, String>;
     fn play(&mut self, from: usize, end: Option<usize>, looped: Option<bool>, speed: Option<f32>, metronome: Option<bool>) -> Result<String, String>;
     fn stop(&mut self);
     fn status_json(&self) -> Value;
@@ -359,24 +359,147 @@ pub trait ActionHost {
     }
 }
 
-/// Without an explicit export destination, derive a sibling of the current score.
-pub fn save_destination(path: Option<PathBuf>, current: Option<&PathBuf>, format: &str) -> Result<PathBuf, String> {
+/// Resolve a path without following a missing leaf, resolving symlinks on existing ancestors/targets.
+fn resolve_save_path(path: &Path) -> Result<PathBuf, String> {
+    if path.as_os_str().is_empty() {
+        return Err("La ruta de guardado está vacía.".into());
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().map_err(|e| e.to_string())?.join(path)
+    };
+    let mut normalized = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    if normalized.symlink_metadata().is_ok() {
+        return std::fs::canonicalize(&normalized)
+            .map_err(|e| format!("No se pudo resolver la ruta destino: {e}"));
+    }
+    let mut existing = normalized.clone();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while existing.symlink_metadata().is_err() {
+        let Some(name) = existing.file_name().map(|n| n.to_os_string()) else {
+            return Err("No se encontró un directorio padre válido para guardar.".into());
+        };
+        tail.push(name);
+        if !existing.pop() {
+            return Err("No se encontró un directorio padre válido para guardar.".into());
+        }
+    }
+    let mut resolved = std::fs::canonicalize(&existing)
+        .map_err(|e| format!("No se pudo resolver el directorio destino: {e}"))?;
+    for part in tail.into_iter().rev() {
+        resolved.push(part);
+    }
+    Ok(resolved)
+}
+
+/// Canonicalize an allowed root directory (or preserve its normalized absolute form if not yet created).
+fn canonical_root(dir: &Path) -> Option<PathBuf> {
+    if dir.symlink_metadata().is_ok() {
+        std::fs::canonicalize(dir).ok()
+    } else {
+        let mut existing = dir.to_path_buf();
+        let mut tail: Vec<std::ffi::OsString> = Vec::new();
+        while existing.symlink_metadata().is_err() {
+            tail.push(existing.file_name()?.to_os_string());
+            if !existing.pop() {
+                return None;
+            }
+        }
+        let mut resolved = std::fs::canonicalize(&existing).ok()?;
+        for part in tail.into_iter().rev() {
+            resolved.push(part);
+        }
+        Some(resolved)
+    }
+}
+
+/// Allowed save directories for MCP: the open score's folder (if any) and Cuerdas' data folder.
+pub fn allowed_save_roots(current: Option<&PathBuf>) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(dir) = current.and_then(|p| p.parent()) {
+        if let Some(r) = canonical_root(dir) {
+            roots.push(r);
+        }
+    }
+    if let Some(dir) = crate::data_dir() {
+        if let Some(r) = canonical_root(&dir) {
+            if !roots.contains(&r) {
+                roots.push(r);
+            }
+        }
+    }
+    roots
+}
+
+/// Validate and compute the safe MCP save destination.
+/// - Forces the file extension to match `format` (`.gp5`, `.mid`, or `.txt`).
+/// - Rejects exporting non-gp5 directly onto a `.gp5` path.
+/// - Restricts the resolved path (after symlink and `..` resolution) to `allowed_roots`.
+/// - Refuses to overwrite another existing file unless `overwrite` is `true`.
+pub fn save_destination_with_roots(
+    path: Option<PathBuf>,
+    current: Option<&PathBuf>,
+    format: &str,
+    overwrite: bool,
+    allowed_roots: &[PathBuf],
+) -> Result<(PathBuf, bool), String> {
     let ext = match format {
         "gp5" | "" => "gp5",
         "midi" | "mid" => "mid",
         "ascii" | "txt" => "txt",
         _ => return Err(format!("Formato no soportado: '{format}'. Usa gp5, mid o txt.")),
     };
-    if let Some(mut path) = path {
-        if path.extension().is_none() { path.set_extension(ext); }
+    let raw = if let Some(mut path) = path {
         if ext != "gp5" && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gp5")) {
             return Err("Elige un archivo de exportación distinto de la partitura GP5.".into());
         }
-        Ok(path)
+        path.set_extension(ext);
+        path
     } else {
         let score = current.ok_or("Especifica una ruta para guardar la canción nueva.")?;
-        Ok(if ext == "gp5" { score.clone() } else { score.with_extension(ext) })
+        if ext == "gp5" { score.clone() } else { score.with_extension(ext) }
+    };
+
+    let resolved = resolve_save_path(&raw)?;
+    if allowed_roots.is_empty() || !allowed_roots.iter().any(|r| resolved.starts_with(r)) {
+        return Err(
+            "Ruta de guardado no permitida por MCP: guarda dentro de la carpeta de la partitura abierta o de ~/Library/Application Support/Cuerdas.".into()
+        );
     }
+
+    let current_canonical = current.and_then(|p| std::fs::canonicalize(p).ok());
+    let is_same_open_score = ext == "gp5"
+        && current_canonical.as_ref().is_some_and(|c| c == &resolved);
+    let exists = resolved.symlink_metadata().is_ok();
+    let overwriting_other = exists && !is_same_open_score;
+    if overwriting_other && !overwrite {
+        return Err(format!(
+            "El archivo destino ya existe ({}). Pasa overwrite: true para confirmar su sobrescritura.",
+            resolved.display()
+        ));
+    }
+    Ok((resolved, overwriting_other))
+}
+
+/// Without an explicit export destination, derive a sibling of the current score.
+pub fn save_destination(
+    path: Option<PathBuf>,
+    current: Option<&PathBuf>,
+    format: &str,
+    overwrite: bool,
+) -> Result<(PathBuf, bool), String> {
+    let roots = allowed_save_roots(current);
+    save_destination_with_roots(path, current, format, overwrite, &roots)
 }
 
 /// Standalone headless host used when `cuerdas --mcp` runs without an open GUI window.
@@ -466,9 +589,12 @@ impl ActionHost for HeadlessHost {
         self.status = format!("Abierto (headless): {}", path.display());
         Ok(())
     }
-    fn save_file(&mut self, path: Option<PathBuf>, format: &str) -> Result<PathBuf, String> {
+    fn save_file(&mut self, path: Option<PathBuf>, format: &str, overwrite: bool) -> Result<PathBuf, String> {
         let format = format.to_ascii_lowercase();
-        let p = save_destination(path, self.path.as_ref(), &format)?;
+        let (p, _) = save_destination(path, self.path.as_ref(), &format, overwrite)?;
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
         match format.as_str() {
             "mid" | "midi" => {
                 std::fs::write(&p, player::to_midi(&self.song)).map_err(|e| e.to_string())?;
@@ -668,7 +794,8 @@ pub fn dispatch_action(host: &mut dyn ActionHost, op: &str, p: &Value) -> Action
         "save_file" => {
             let path = p.get("path").and_then(|x| x.as_str()).map(PathBuf::from);
             let format = p.get("format").and_then(|x| x.as_str()).unwrap_or("gp5");
-            match host.save_file(path, format) {
+            let overwrite = p.get("overwrite").and_then(|x| x.as_bool()).unwrap_or(false);
+            match host.save_file(path, format, overwrite) {
                 Ok(saved) => ActionResponse::ok(json!({ "saved_path": saved.display().to_string(), "format": format })),
                 Err(e) => ActionResponse::err(e),
             }
@@ -1224,9 +1351,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("cuerdas-replacement-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let score = dir.join("original.gp5");
-        host.save_file(Some(score.clone()), "gp5").unwrap();
+        host.path = Some(score.clone());
+        std::fs::write(&score, gp::write_gp5(&host.song)).unwrap();
+        host.save_file(Some(score.clone()), "gp5", false).unwrap();
         assert!(dispatch_action(&mut host, "set_song_metadata", &json!({"title": "Borrador"})).ok);
-        host.save_file(None, "mid").unwrap();
+        host.save_file(None, "mid", false).unwrap();
         let open = json!({"path": score});
         for op in ["open_file", "new_song"] {
             let result = dispatch_action(&mut host, op, &open);
@@ -1235,7 +1364,7 @@ mod tests {
             assert!(!host.undo_stack.is_empty());
             assert!(host.dirty);
         }
-        host.save_file(None, "gp5").unwrap();
+        host.save_file(None, "gp5", false).unwrap();
         assert!(dispatch_action(&mut host, "open_file", &open).ok);
         assert_eq!(host.song.title, "Borrador");
         assert!(dispatch_action(&mut host, "new_song", &json!({"title": "Otra"})).ok);
@@ -1248,17 +1377,73 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("cuerdas-export-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut host = HeadlessHost::default();
-        let score = host.save_file(Some(dir.join("score.gp5")), "gp5").unwrap();
+        let score = dir.join("score.gp5");
+        host.path = Some(score.clone());
+        std::fs::write(&score, gp::write_gp5(&host.song)).unwrap();
         let original = std::fs::read(&score).unwrap();
         for (format, ext) in [("midi", "mid"), ("ascii", "txt")] {
-            let export = host.save_file(None, format).unwrap();
-            assert_eq!(export, score.with_extension(ext));
+            let export = host.save_file(None, format, false).unwrap();
+            assert_eq!(export, std::fs::canonicalize(score.with_extension(ext)).unwrap());
             assert!(export.is_file());
-            assert!(host.save_file(Some(score.clone()), format).is_err());
+            assert!(host.save_file(Some(score.clone()), format, true).is_err());
             assert_eq!(std::fs::read(&score).unwrap(), original);
             assert_eq!(host.path.as_ref(), Some(&score));
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn save_destination_enforces_extension_roots_and_overwrite() {
+        let base = std::env::temp_dir().join(format!("cuerdas-save-policy-{}", std::process::id()));
+        let allowed = base.join("allowed");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&allowed).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let open_score = allowed.join("song.gp5");
+        std::fs::write(&open_score, b"gp5").unwrap();
+        let roots = vec![std::fs::canonicalize(&allowed).unwrap()];
+
+        // Forces extension to match format
+        let (p_mid, over) = save_destination_with_roots(
+            Some(allowed.join("export.mp3")),
+            Some(&open_score),
+            "mid",
+            false,
+            &roots,
+        )
+        .unwrap();
+        assert_eq!(p_mid.extension().and_then(|e| e.to_str()), Some("mid"));
+        assert!(!over);
+
+        // Blocks traversal outside allowed roots
+        assert!(save_destination_with_roots(
+            Some(allowed.join("../outside/escape.gp5")),
+            Some(&open_score),
+            "gp5",
+            true,
+            &roots,
+        )
+        .is_err());
+
+        // Blocks symlink escaping allowed roots
+        let link = allowed.join("escape_link.gp5");
+        let outside_target = outside.join("target.gp5");
+        std::fs::write(&outside_target, b"secret").unwrap();
+        std::os::unix::fs::symlink(&outside_target, &link).unwrap();
+        assert!(save_destination_with_roots(Some(link), Some(&open_score), "gp5", true, &roots).is_err());
+
+        // Refuses overwriting another file unless overwrite: true
+        let other = allowed.join("other.gp5");
+        std::fs::write(&other, b"other").unwrap();
+        assert!(save_destination_with_roots(Some(other.clone()), Some(&open_score), "gp5", false, &roots).is_err());
+        let (_, over_other) = save_destination_with_roots(Some(other), Some(&open_score), "gp5", true, &roots).unwrap();
+        assert!(over_other);
+
+        // Saving over the currently open score does not require overwrite: true
+        let (_, over_self) = save_destination_with_roots(Some(open_score.clone()), Some(&open_score), "gp5", false, &roots).unwrap();
+        assert!(!over_self);
+
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

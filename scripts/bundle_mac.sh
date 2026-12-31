@@ -127,6 +127,11 @@ for helper in transcribe_audio.py setup_transcriber.sh mcp_http_bridge.py; do
     chmod 755 "$APP_DIR/Contents/Resources/$helper"
   fi
 done
+for lockfile in requirements-demucs.lock requirements-basic-pitch.lock; do
+  if [[ -f "$ROOT/scripts/$lockfile" ]]; then
+    cp "$ROOT/scripts/$lockfile" "$APP_DIR/Contents/Resources/$lockfile"
+  fi
+done
 
 # Generate 1024x1024 obsidian & crimson metal guitar pick icon and pack valid macOS .icns
 python3 - "$APP_DIR/Contents/Resources/Cuerdas.icns" "$ROOT/shots/icon.png" <<'PY'

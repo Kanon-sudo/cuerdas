@@ -22,7 +22,7 @@ El código fuente propio de **Cuerdas** se publica bajo la [licencia MIT](LICENS
 
 El catálogo guarda las cuerdas por orden físico, desde la última hasta la primera, incluso cuando una cuerda anterior suena más aguda. El programa MIDI sugerido para cada afinación es un valor de reproducción de Cuerdas.
 
-La primera versión utilizó datos de Guitar Pro. Las referencias documentan las entradas actuales.
+La primera versión de estas tablas (`GM`, `DRUMS` y afinaciones) utilizó datos de referencia de Guitar Pro. Las entradas actuales —los 128 programas General MIDI, las 61 notas de percusión GM1/GM2 y las 40 afinaciones— fueron revisadas y cotejadas con las especificaciones y fuentes públicas enlazadas arriba.
 
 ## Dependencias compiladas (Rust / Cargo)
 
