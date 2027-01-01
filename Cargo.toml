@@ -1,6 +1,6 @@
 [package]
 name = "cuerdas"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2021"
 authors = ["Kanon-sudo"]
 description = "Editor nativo de partituras y tablaturas para macOS con síntesis MIDI, transcripción local por IA y servidor MCP"
